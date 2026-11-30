@@ -10,7 +10,7 @@ from flask import Flask, jsonify
 
 from config import (
     BACKTEST_COMPARE_DAYS, BREAKOUT_BACKTEST_DAYS, FETCH_INTERVAL_SEC, LONGSHORT_BACKTEST_DAYS, MOMENTUM_BACKTEST_YEARS,
-    NAKANE_BACKTEST_DAYS, NAKANE_LONG_YEARS, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
+    NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
 )
 from improved.data_fetcher import fetch_klines
 from improved.strategy import generate_signal
@@ -96,6 +96,13 @@ if NAKANE_LONG_YEARS > 0:
 
     logger.info("[NAKANE-LONG] 仲値の長期検証を%d年ぶんで実行します", NAKANE_LONG_YEARS)
     run_nakane_long_in_background(NAKANE_LONG_YEARS)
+
+if NAKANE_FXCM_YEARS > 0:
+    # 仲値後のドテン売りの長期検証(FXCMのデータ。通常は無効)。別スレッドで1回だけ実行する。
+    from improved.nakane_fxcm import run_nakane_fxcm_in_background
+
+    logger.info("[NAKANE-FXCM] 仲値の長期検証(FXCM)を%d年ぶんで実行します", NAKANE_FXCM_YEARS)
+    run_nakane_fxcm_in_background(NAKANE_FXCM_YEARS)
 
 latest_status = {"updated_at": None, "price": None, "signal": None, "action": None, "portfolio_value": None}
 status_lock = threading.Lock()

@@ -176,6 +176,12 @@ NAKANE_LONG_YEARS = _get_int("NAKANE_LONG_YEARS", "0")
 if not 0 <= NAKANE_LONG_YEARS <= 12:
     raise RuntimeError(f"NAKANE_LONG_YEARS は0〜12の整数にしてください(現在の値: {NAKANE_LONG_YEARS})")
 
+# 1以上にすると、起動後、2012年から数えてその年数ぶんのUSD/JPY 1分足(FXCMの公開データ、週ごとのファイル)で、
+# 仲値後のドテン売りの再現性の検証を1回実行し、結果をログ・Telegramに出す。0なら無効。
+NAKANE_FXCM_YEARS = _get_int("NAKANE_FXCM_YEARS", "0")
+if not 0 <= NAKANE_FXCM_YEARS <= 12:
+    raise RuntimeError(f"NAKANE_FXCM_YEARS は0〜12の整数にしてください(現在の値: {NAKANE_FXCM_YEARS})")
+
 # 日足モメンタム検証の種類: "diag"=負けた原因の診断(銘柄別の寄与・分布・損切りの効果・データの異常)、
 # "compare"=戦略のパターン比較
 MOMENTUM_MODE = os.getenv("MOMENTUM_MODE", "diag")
