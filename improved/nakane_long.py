@@ -258,7 +258,7 @@ def welch_t(a: list[float], b: list[float]) -> float:
     return (sum(a) / len(a) - sum(b) / len(b)) / var ** 0.5 if var > 0 else 0.0
 
 
-def build_report(data, header: str):
+def build_report(data, header: str, source_label: str = "Dukascopy"):
     data = {d: o for d, o in data.items() if all(m in o for m in REQUIRED_MINUTES)}
     days = sorted(data)
     gotobi = gotobi_days(days[0], days[-1])
@@ -296,7 +296,7 @@ def build_report(data, header: str):
     passed = sum(1 for _, ok in checks if ok)
     lines = [
         header,
-        f"営業日{len(days)}日(ゴトー日{len(g_days)}・その他{len(n_days)}) Dukascopyの中央値スプレッド 9:55={spreads[BASE_ENTRY]:.1f}・10:30={spreads[BASE_EXIT]:.1f}pips",
+        f"営業日{len(days)}日(ゴトー日{len(g_days)}・その他{len(n_days)}) {source_label}の中央値スプレッド 9:55={spreads[BASE_ENTRY]:.1f}・10:30={spreads[BASE_EXIT]:.1f}pips",
         f"■基準(ゴトー日 9:55売り→10:30、固定コスト{FIXED_COST_PIPS}pips込み): 平均{st['mean']:+.2f}pips 勝率{st['win']:.0f}% t{st['t']:+.1f} n{st['n']}",
         f"  95%信頼区間[{lo:+.2f},{hi:+.2f}] 並べ替え検定p={p:.3f}",
         f"■中値の動き(pips) 9:55→10:30 ゴトー日{stats(moves_g)['mean']:+.1f} / その他{stats(moves_n)['mean']:+.1f} (差のt{t_diff:+.1f})",
@@ -305,7 +305,7 @@ def build_report(data, header: str):
         f"■事前に決めた条件の達成: {passed}/5",
     ] + [f"  {'○' if ok else '×'} {name}" for name, ok in checks] + [
         "(GMOコイン期間 2023-11〜: 基準+2.5pips、9:54→9:57は-2.1pips)",
-        "※別の会社(ECN)のレートで、固定コストは仮定。1つのルールの再現を見る検証。",
+        "※別の会社のレートで、固定コストは仮定。1つのルールの再現を見る検証。",
     ]
     return "\n".join(lines)
 
