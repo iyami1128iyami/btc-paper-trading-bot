@@ -182,6 +182,13 @@ NAKANE_FXCM_YEARS = _get_int("NAKANE_FXCM_YEARS", "0")
 if not 0 <= NAKANE_FXCM_YEARS <= 12:
     raise RuntimeError(f"NAKANE_FXCM_YEARS は0〜12の整数にしてください(現在の値: {NAKANE_FXCM_YEARS})")
 
+# 1以上にすると、起動後、ロンドン・ブレイクアウト(東京ボックスのブレイク)の検証を1回実行する。
+# 値は、GMOコインの1分足を取得する日数(最大1100)。FXCMの2012〜2018年と合わせて検証し、結果をログ・Telegramに出す
+# (取得に約40分)。0なら無効。
+LONDON_BREAKOUT_DAYS = _get_int("LONDON_BREAKOUT_DAYS", "0")
+if not 0 <= LONDON_BREAKOUT_DAYS <= 1100:
+    raise RuntimeError(f"LONDON_BREAKOUT_DAYS は0〜1100の整数にしてください(現在の値: {LONDON_BREAKOUT_DAYS})")
+
 # 日足モメンタム検証の種類: "diag"=負けた原因の診断(銘柄別の寄与・分布・損切りの効果・データの異常)、
 # "compare"=戦略のパターン比較
 MOMENTUM_MODE = os.getenv("MOMENTUM_MODE", "diag")

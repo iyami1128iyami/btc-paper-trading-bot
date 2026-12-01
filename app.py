@@ -10,7 +10,7 @@ from flask import Flask, jsonify
 
 from config import (
     BACKTEST_COMPARE_DAYS, BREAKOUT_BACKTEST_DAYS, FETCH_INTERVAL_SEC, LONGSHORT_BACKTEST_DAYS, MOMENTUM_BACKTEST_YEARS,
-    NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
+    LONDON_BREAKOUT_DAYS, NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
 )
 from improved.data_fetcher import fetch_klines
 from improved.strategy import generate_signal
@@ -103,6 +103,13 @@ if NAKANE_FXCM_YEARS > 0:
 
     logger.info("[NAKANE-FXCM] 仲値の長期検証(FXCM)を%d年ぶんで実行します", NAKANE_FXCM_YEARS)
     run_nakane_fxcm_in_background(NAKANE_FXCM_YEARS)
+
+if LONDON_BREAKOUT_DAYS > 0:
+    # ロンドン・ブレイクアウトの検証(通常は無効)。別スレッドで1回だけ実行する。
+    from improved.london_breakout import run_london_in_background
+
+    logger.info("[LONDON] ロンドン・ブレイクアウトの検証を実行します(GMO直近%d日)", LONDON_BREAKOUT_DAYS)
+    run_london_in_background(LONDON_BREAKOUT_DAYS)
 
 latest_status = {"updated_at": None, "price": None, "signal": None, "action": None, "portfolio_value": None}
 status_lock = threading.Lock()
