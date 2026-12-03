@@ -28,13 +28,16 @@
 """
 
 import csv
+import gc
 import gzip
 import io
+import json
 import logging
 import re
 import statistics
 import threading
 import time
+import zlib
 from datetime import date, datetime, timedelta, timezone
 
 import requests
@@ -43,7 +46,7 @@ import config
 from improved import nakane_fxcm as fxcm
 from improved.breakout_compare import direction_permutation_p
 from improved.jp_calendar import is_business_day
-from improved.nakane_compare import API_FEE_PIPS_PER_FILL, DATA_START, FETCH_SLEEP_SEC, PIP, PUBLIC_API, SYMBOL, bootstrap_ci, stats
+from improved.nakane_compare import API_FEE_PIPS_PER_FILL, DATA_START, FETCH_SLEEP_SEC, PIP, PUBLIC_API, SYMBOL, _redis_client, bootstrap_ci, stats
 from improved.notifier import notify
 from improved.spread_probe import _describe_error
 
@@ -98,6 +101,57 @@ def build_day(minutes: dict[int, tuple]):
     return {"box": (hi, lo), "bars": bars}
 
 
+
+# ---------------------------------------------------------------- 縮小したデータの保存(Redis)
+# メモリ節約のため、FXCMは週ごとに「ボックス高安+15分足」へ縮め、元の1分足はすぐ捨てる。
+# 縮めた結果はRedis(REDIS_URL)にも保存し、再起動後は不足分だけ取得する(失敗しても無視)。
+CACHE_KEY_FXCM = "london:cache:v1:fxcm"
+CACHE_KEY_GMO = "london:cache:v1:gmo"
+CACHE_MAX_BYTES = 8_000_000
+CACHE_TTL_SEC = 90 * 86400
+
+
+def _encode_days(days: dict, empty: list | None = None) -> bytes:
+    payload = {"days": {d.isoformat(): {"box": list(v["box"]), "bars": {str(m): list(b) for m, b in v["bars"].items()}} for d, v in days.items()},
+               "empty": [d.isoformat() for d in (empty or [])]}
+    return zlib.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), 6)
+
+
+def _decode_days(blob: bytes):
+    raw = json.loads(zlib.decompress(blob).decode("utf-8"))
+    days = {date.fromisoformat(d): {"box": tuple(v["box"]), "bars": {int(m): tuple(b) for m, b in v["bars"].items()}} for d, v in raw["days"].items()}
+    return days, {date.fromisoformat(d) for d in raw.get("empty", [])}
+
+
+def load_days_cache(key: str):
+    try:
+        client = _redis_client()
+        blob = client.get(key) if client else None
+        if not blob:
+            return {}, set()
+        days, empty = _decode_days(blob)
+        logger.info("[LONDON] 保存済みのデータを読み込みました(%s: %d日)", key.rsplit(":", 1)[-1], len(days))
+        return days, empty
+    except Exception as exc:
+        logger.warning("[LONDON] 保存済みデータを読めませんでした(無視して取得します): %s", _describe_error(exc))
+        return {}, set()
+
+
+def save_days_cache(key: str, days: dict, empty: list | None = None) -> None:
+    try:
+        client = _redis_client()
+        if client is None:
+            return
+        blob = _encode_days(days, empty)
+        if len(blob) > CACHE_MAX_BYTES:
+            logger.warning("[LONDON] 保存データが大きすぎるため保存しません(%d bytes)", len(blob))
+            return
+        client.set(key, blob, ex=CACHE_TTL_SEC)
+        logger.info("[LONDON] データを保存しました(%s: %d日、%d bytes)", key.rsplit(":", 1)[-1], len(days), len(blob))
+    except Exception as exc:
+        logger.warning("[LONDON] データを保存できませんでした(無視します): %s", _describe_error(exc))
+
+
 # ---------------------------------------------------------------- FXCM(週ごとのCSV)
 
 def _norm(name: str) -> str:
@@ -147,18 +201,35 @@ def parse_week_full(raw: bytes, fmt_hint: str | None = None):
 
 
 def fetch_fxcm(years: int = 7):
-    """FXCMの2012年から数えてyears年ぶん。戻り値: ({UTCの日: build_dayの結果}, メモ, 途中で止まったか)。"""
+    """FXCMの2012年から数えてyears年ぶん。戻り値: ({UTCの日: build_dayの結果}, メモ, 途中で止まったか)。
+    メモリ節約: 1分足は、直近の約1週間ぶんだけ保持し、それより古い日はbuild_dayで縮めて元データを捨てる。"""
+    cached, _ = load_days_cache(CACHE_KEY_FXCM)
+    last_year = fxcm.FIRST_YEAR + years - 1
+    if cached and max(cached) >= date(last_year, 12, 1):
+        return cached, [f"FXCM: 保存済みデータを使用、営業日{len(cached)}日"], False
     fmt = fxcm.probe_format()
+    days: dict = {}
     raw_days: dict[date, dict[int, tuple]] = {}
     failures, missing, ok, consecutive, partial = [], 0, 0, 0, False
+
+    def finalize(before: date | None):
+        for d in sorted(k for k in raw_days if before is None or k < before):
+            bd = build_day(raw_days.pop(d))
+            if bd is not None:
+                days[d] = bd
+
     for year in range(fxcm.FIRST_YEAR, fxcm.FIRST_YEAR + years):
         for week in range(1, 54):
             try:
                 raw = fxcm.fetch_week_retry(year, week)
                 consecutive = 0
                 part, _, _ = parse_week_full(raw, fmt)
+                del raw
                 for day, minutes in part.items():
                     raw_days.setdefault(day, {}).update({m: v for m, v in minutes.items() if m not in raw_days.get(day, {})})
+                if part:
+                    finalize(max(part) - timedelta(days=7))
+                del part
                 ok += 1
             except fxcm.NotFound:
                 missing += 1
@@ -169,11 +240,15 @@ def fetch_fxcm(years: int = 7):
                     partial = True
                     break
             time.sleep(fxcm.REQUEST_SLEEP_SEC)
-        logger.info("[LONDON] FXCM %d年まで取得(ファイル%d本、なし%d本、失敗%d件)", year, ok, missing, len(failures))
+        gc.collect()
+        logger.info("[LONDON] FXCM %d年まで取得(ファイル%d本、なし%d本、失敗%d件、縮小済み%d日)", year, ok, missing, len(failures), len(days))
         if partial:
             break
-    days = {d: bd for d, m in raw_days.items() if (bd := build_day(m)) is not None}
+    finalize(None)
+    gc.collect()
     notes = [f"FXCM: ファイル{ok}本(なし{missing}本)、営業日{len(days)}日" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
+    if not partial:
+        save_days_cache(CACHE_KEY_FXCM, days)
     return days, notes, partial
 
 
@@ -203,14 +278,20 @@ def fetch_gmo(days: int):
     today = datetime.now(timezone.utc).date()
     end = today - timedelta(days=1)
     start = max(DATA_START, end - timedelta(days=days - 1))
-    targets = [d for d in (start + timedelta(days=i) for i in range((end - start).days + 1)) if is_business_day(d)]
-    out, failures, consecutive, partial = {}, [], 0, False
+    all_targets = [d for d in (start + timedelta(days=i) for i in range((end - start).days + 1)) if is_business_day(d)]
+    cached, empty = load_days_cache(CACHE_KEY_GMO)
+    out = {d: v for d, v in cached.items() if d >= start}
+    targets = [d for d in all_targets if d not in out and d not in empty]
+    failures, consecutive, partial, fetched = [], 0, False, 0
     for i, day in enumerate(targets):
         try:
             bd = build_day(fetch_gmo_day(day))
             consecutive = 0
+            fetched += 1
             if bd is not None:
                 out[day] = bd
+            else:
+                empty.add(day)
         except Exception as exc:
             failures.append(f"{day}: {_describe_error(exc)}")
             consecutive += 1
@@ -218,8 +299,10 @@ def fetch_gmo(days: int):
                 partial = True
                 break
         if (i + 1) % 100 == 0:
-            logger.info("[LONDON] GMO %d/%d日(取得%d・失敗%d)", i + 1, len(targets), len(out), len(failures))
-    notes = [f"GMO: 営業日{len(targets)}日中{len(out)}日" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
+            logger.info("[LONDON] GMO %d/%d日(取得%d・失敗%d)", i + 1, len(targets), fetched, len(failures))
+            save_days_cache(CACHE_KEY_GMO, out, sorted(empty))
+    save_days_cache(CACHE_KEY_GMO, out, sorted(empty))
+    notes = [f"GMO: 営業日{len(all_targets)}日中{len(out)}日(新規取得{fetched}日)" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
     return out, notes, partial
 
 
