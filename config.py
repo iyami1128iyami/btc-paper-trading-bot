@@ -198,6 +198,12 @@ if not 0 <= LONDON_1MIN_DAYS <= 1100:
 if LONDON_1MIN_DAYS > 0 and LONDON_BREAKOUT_DAYS > 0:
     raise RuntimeError("LONDON_1MIN_DAYS と LONDON_BREAKOUT_DAYS は同時に有効にできません。どちらかを0にしてください")
 
+# 1にすると、仲値後のドテン売りの「観察ボット」を常駐させる(売買はしない。USD/JPYの価格を記録するだけ)。
+# 営業日の日本時間9:55と10:30付近のBID/ASKを1秒ごとに記録し、ゴトー日の終了後にTelegramへ結果と累計を通知する。0なら無効。
+NAKANE_OBSERVE = _get_int("NAKANE_OBSERVE", "0")
+if NAKANE_OBSERVE not in (0, 1):
+    raise RuntimeError(f"NAKANE_OBSERVE は0か1にしてください(現在の値: {NAKANE_OBSERVE})")
+
 # 日足モメンタム検証の種類: "diag"=負けた原因の診断(銘柄別の寄与・分布・損切りの効果・データの異常)、
 # "compare"=戦略のパターン比較
 MOMENTUM_MODE = os.getenv("MOMENTUM_MODE", "diag")

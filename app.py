@@ -10,7 +10,7 @@ from flask import Flask, jsonify
 
 from config import (
     BACKTEST_COMPARE_DAYS, BREAKOUT_BACKTEST_DAYS, FETCH_INTERVAL_SEC, LONGSHORT_BACKTEST_DAYS, MOMENTUM_BACKTEST_YEARS,
-    LONDON_1MIN_DAYS, LONDON_BREAKOUT_DAYS, NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
+    LONDON_1MIN_DAYS, LONDON_BREAKOUT_DAYS, NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, NAKANE_OBSERVE, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
 )
 from improved.data_fetcher import fetch_klines
 from improved.strategy import generate_signal
@@ -117,6 +117,13 @@ if LONDON_1MIN_DAYS > 0:
 
     logger.info("[LONDON1] ロンドン・ブレイクアウトの1分足検証を実行します(GMO直近%d日)", LONDON_1MIN_DAYS)
     run_london_1min_in_background(LONDON_1MIN_DAYS)
+
+if NAKANE_OBSERVE == 1:
+    # 仲値後のドテン売りの観察ボット(売買しない。価格の記録のみ)。常駐スレッドで動く。
+    from improved.nakane_observer import run_observer_in_background
+
+    logger.info("[OBS] 仲値の観察ボットを開始します(売買はしません)")
+    run_observer_in_background()
 
 latest_status = {"updated_at": None, "price": None, "signal": None, "action": None, "portfolio_value": None}
 status_lock = threading.Lock()
