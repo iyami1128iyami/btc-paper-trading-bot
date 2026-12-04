@@ -1,0 +1,363 @@
+"""
+ロンドン・ブレイクアウト(東京ボックス)の、1分足での厳密検証。ドル円。
+
+london_breakout.py(15分足の近似)と、ルールは同じ。事前に固定済みで、結果を見てから変えない。
+ - ボックス: UTC 0:00〜6:00の中値の高値と安値。
+ - 監視: ロンドン開始(UTC 7:00または8:00)から4時間。15分足の「終値」(中値)がボックスを抜けたら、その方向。1日1回まで。
+ - エントリー: ブレイクした足の次の15分の、最初の1分足の始値(買いはASK、売りはBID)。
+ - 決済: ロンドンクローズ(UTC 16:00または17:00)の最初の1分足の始値(買いはBID、売りはASK)。
+ - 対象パターン(2通り): P1 損切りなし / P2 損切り=ボックスの反対側。P3(トレーリング)は、15分足で優位がなかったため対象外。
+ - 15分足との違い: 損切りの判定を、15分足ではなく1分足の高値・安値で行う(足の中の順序の近似が消える)。
+   損切りに触れた最初の1分で決済し、その1分の始値がすでに損切りを越えていれば始値で決済する(ギャップ)。
+ - 手数料・5条件は、15分足の検証と同じ(合算t≥2.5/2期間ともプラス/前半後半ともプラス/0.5pips悪化でもプラス/方向検定p<0.01)。
+
+メモリ節約: 1日ごとに取引結果を出して、1分足は捨てる(結果だけ残す)。結果はRedisにも保存し、再起動後は不足分だけ取得する。
+同じ1分足から、15分足の結果(参考)も同時に出す。P1は、損切りがないので、15分足の結果と一致するはず(整合の確認)。
+
+近似・限界: 1分足の中の順序は不明。英国の祝日は除外していない。FXCMのスプレッドは、最も狭い条件の口座に基づく参考値。
+"""
+
+import gc
+import json
+import logging
+import statistics
+import threading
+import time
+import zlib
+from datetime import date, datetime, timedelta, timezone
+
+from improved import nakane_fxcm as fxcm
+from improved.breakout_compare import direction_permutation_p
+from improved.jp_calendar import is_business_day
+from improved.london_breakout import (
+    BAR, BOX_END, LAST_MINUTE, MAX_CONSECUTIVE_FAILURES, MIN_BOX_RATIO, MIN_DAYS_FOR_PARTIAL, WATCH_MINUTES,
+    build_day, fetch_gmo_day, london_open_close_utc, parse_week_full, trade_day,
+)
+from improved.nakane_compare import API_FEE_PIPS_PER_FILL, DATA_START, PIP, _redis_client, bootstrap_ci, stats
+from improved.notifier import notify
+from improved.spread_probe import _describe_error
+
+logger = logging.getLogger(__name__)
+
+CACHE_KEY_FXCM = "london:cache:v2:1min:fxcm"
+CACHE_KEY_GMO = "london:cache:v2:1min:gmo"
+CACHE_MAX_BYTES = 8_000_000
+CACHE_TTL_SEC = 90 * 86400
+KEYS = ("p1_15", "p2_15", "p1_1", "p2_1")
+
+
+# ---------------------------------------------------------------- 1日ぶんの取引(1分足)
+
+def _first(minutes: dict, start: int):
+    for m in range(start, start + BAR):
+        if m in minutes:
+            return m, minutes[m]
+    return None
+
+
+def _last(minutes: dict, start: int):
+    for m in range(start + BAR - 1, start - 1, -1):
+        if m in minutes:
+            return minutes[m]
+    return None
+
+
+def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_level):
+    entry = e_v[4] if direction > 0 else e_v[0]                          # 買い=ASK始値、売り=BID始値
+    entry_mid = (e_v[0] + e_v[4]) / 2
+    exit_price, exit_mid, stopped = (x_v[0] if direction > 0 else x_v[4]), (x_v[0] + x_v[4]) / 2, False
+    if use_stop:
+        for k in range(entry_m, close_m):
+            b = minutes.get(k)
+            if b is None:
+                continue
+            if direction > 0 and b[2] <= stop_level:                     # 買い: BIDの安値が損切りに触れた
+                exit_price = b[0] if b[0] <= stop_level else stop_level
+                exit_mid, stopped = exit_price + (b[4] - b[0]) / 2, True
+                break
+            if direction < 0 and b[5] >= stop_level:                     # 売り: ASKの高値が損切りに触れた
+                exit_price = b[4] if b[4] >= stop_level else stop_level
+                exit_mid, stopped = exit_price - (b[4] - b[0]) / 2, True
+                break
+    gross = direction * (exit_price - entry) / PIP
+    net = gross - 2 * API_FEE_PIPS_PER_FILL
+    mid_move = (exit_mid - entry_mid) / PIP
+    return {"day": day, "direction": direction, "gross": gross, "net": net, "stopped": stopped,
+            "mid_move": mid_move, "cost": direction * mid_move - net}
+
+
+def trades_1min(day: date, minutes: dict):
+    """1日ぶんの1分足から、1分足の結果(p1_1,p2_1)を出す。ボックスが作れない日はNone(日ごと除外)。"""
+    box = [v for m, v in minutes.items() if m < BOX_END]
+    if len(box) < BOX_END * MIN_BOX_RATIO:
+        return None
+    hi = max((v[1] + v[5]) / 2 for v in box)
+    lo = min((v[2] + v[6]) / 2 for v in box)
+    open_m, close_m = london_open_close_utc(day)
+    out = {"p1_1": None, "p2_1": None}
+    for m in range(open_m, open_m + WATCH_MINUTES, BAR):
+        last = _last(minutes, m)
+        if last is None:
+            continue
+        mid_close = (last[3] + last[7]) / 2
+        if not (mid_close > hi or mid_close < lo):
+            continue
+        direction = 1 if mid_close > hi else -1
+        entry_m = m + BAR
+        if entry_m >= close_m:
+            return out
+        e, x = _first(minutes, entry_m), _first(minutes, close_m)
+        if e is None or x is None:
+            return out
+        stop_level = lo if direction > 0 else hi
+        out["p1_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, False, None)
+        out["p2_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, True, stop_level)
+        return out
+    return out
+
+
+def day_results(day: date, minutes: dict):
+    """1分足の結果と、同じデータの15分足の結果(参考)を、1日ぶん出す。ボックスが作れない日はNone。"""
+    r1 = trades_1min(day, minutes)
+    if r1 is None:
+        return None
+    dd = build_day(minutes)
+    r = dict(r1)
+    r["p1_15"] = trade_day(day, dd, False, False) if dd else None
+    r["p2_15"] = trade_day(day, dd, True, False) if dd else None
+    return r
+
+
+# ---------------------------------------------------------------- 保存(Redis)
+
+def _enc_trade(t):
+    return None if t is None else [t["day"].isoformat(), t["direction"], t["gross"], t["net"], 1 if t["stopped"] else 0, t["mid_move"], t["cost"]]
+
+
+def _dec_trade(v):
+    return None if v is None else {"day": date.fromisoformat(v[0]), "direction": v[1], "gross": v[2], "net": v[3],
+                                   "stopped": bool(v[4]), "mid_move": v[5], "cost": v[6]}
+
+
+def _encode(results: dict, empty) -> bytes:
+    payload = {"r": {d.isoformat(): {k: _enc_trade(v[k]) for k in KEYS} for d, v in results.items()},
+               "e": [d.isoformat() for d in empty]}
+    return zlib.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), 6)
+
+
+def _decode(blob: bytes):
+    raw = json.loads(zlib.decompress(blob).decode("utf-8"))
+    return ({date.fromisoformat(d): {k: _dec_trade(v[k]) for k in KEYS} for d, v in raw["r"].items()},
+            {date.fromisoformat(d) for d in raw.get("e", [])})
+
+
+def load_cache(key: str):
+    try:
+        client = _redis_client()
+        blob = client.get(key) if client else None
+        if not blob:
+            return {}, set()
+        results, empty = _decode(blob)
+        logger.info("[LONDON1] 保存済みの結果を読み込みました(%s: %d日)", key.rsplit(":", 1)[-1], len(results))
+        return results, empty
+    except Exception as exc:
+        logger.warning("[LONDON1] 保存済みの結果を読めませんでした(無視して取得します): %s", _describe_error(exc))
+        return {}, set()
+
+
+def save_cache(key: str, results: dict, empty) -> None:
+    try:
+        client = _redis_client()
+        if client is None:
+            return
+        blob = _encode(results, empty)
+        if len(blob) > CACHE_MAX_BYTES:
+            logger.warning("[LONDON1] 保存データが大きすぎるため保存しません(%d bytes)", len(blob))
+            return
+        client.set(key, blob, ex=CACHE_TTL_SEC)
+        logger.info("[LONDON1] 結果を保存しました(%s: %d日、%d bytes)", key.rsplit(":", 1)[-1], len(results), len(blob))
+    except Exception as exc:
+        logger.warning("[LONDON1] 結果を保存できませんでした(無視します): %s", _describe_error(exc))
+
+
+# ---------------------------------------------------------------- 取得(FXCMは週ごと、GMOは日ごと。取得したらすぐ結果に縮める)
+
+def fetch_fxcm_results(years: int = 7):
+    cached, empty = load_cache(CACHE_KEY_FXCM)
+    last_year = fxcm.FIRST_YEAR + years - 1
+    if cached and max(cached) >= date(last_year, 12, 1):
+        return cached, [f"FXCM: 保存済みの結果を使用、営業日{len(cached)}日"], False
+    fmt = fxcm.probe_format()
+    results: dict = {}
+    empty = set()
+    raw_days: dict[date, dict[int, tuple]] = {}
+    failures, missing, ok, consecutive, partial = [], 0, 0, 0, False
+
+    def finalize(before):
+        for d in sorted(k for k in raw_days if before is None or k < before):
+            r = day_results(d, raw_days.pop(d))
+            if r is None:
+                empty.add(d)
+            else:
+                results[d] = r
+
+    for year in range(fxcm.FIRST_YEAR, fxcm.FIRST_YEAR + years):
+        for week in range(1, 54):
+            try:
+                raw = fxcm.fetch_week_retry(year, week)
+                consecutive = 0
+                part, _, _ = parse_week_full(raw, fmt)
+                del raw
+                for day, minutes in part.items():
+                    raw_days.setdefault(day, {}).update({m: v for m, v in minutes.items() if m not in raw_days.get(day, {})})
+                if part:
+                    finalize(max(part) - timedelta(days=7))
+                del part
+                ok += 1
+            except fxcm.NotFound:
+                missing += 1
+            except Exception as exc:
+                failures.append(f"{year}年{week}週: {_describe_error(exc)}")
+                consecutive += 1
+                if consecutive >= fxcm.MAX_CONSECUTIVE_FAILURES:
+                    partial = True
+                    break
+            time.sleep(fxcm.REQUEST_SLEEP_SEC)
+        gc.collect()
+        logger.info("[LONDON1] FXCM %d年まで取得(ファイル%d本、なし%d本、失敗%d件、結果%d日)", year, ok, missing, len(failures), len(results))
+        if partial:
+            break
+    finalize(None)
+    gc.collect()
+    notes = [f"FXCM: ファイル{ok}本(なし{missing}本)、営業日{len(results)}日" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
+    if not partial:
+        save_cache(CACHE_KEY_FXCM, results, empty)
+    return results, notes, partial
+
+
+def fetch_gmo_results(days: int):
+    end = datetime.now(timezone.utc).date() - timedelta(days=1)
+    start = max(DATA_START, end - timedelta(days=days - 1))
+    all_targets = [d for d in (start + timedelta(days=i) for i in range((end - start).days + 1)) if is_business_day(d)]
+    cached, empty = load_cache(CACHE_KEY_GMO)
+    out = {d: v for d, v in cached.items() if d >= start}
+    targets = [d for d in all_targets if d not in out and d not in empty]
+    failures, consecutive, partial, fetched = [], 0, False, 0
+    for i, day in enumerate(targets):
+        try:
+            r = day_results(day, fetch_gmo_day(day))
+            consecutive = 0
+            fetched += 1
+            if r is None:
+                empty.add(day)
+            else:
+                out[day] = r
+        except Exception as exc:
+            failures.append(f"{day}: {_describe_error(exc)}")
+            consecutive += 1
+            if consecutive >= MAX_CONSECUTIVE_FAILURES or len(failures) > max(10, len(targets) * 0.25):
+                partial = True
+                break
+        if (i + 1) % 100 == 0:
+            logger.info("[LONDON1] GMO %d/%d日(取得%d・失敗%d)", i + 1, len(targets), fetched, len(failures))
+            save_cache(CACHE_KEY_GMO, out, sorted(empty))
+    save_cache(CACHE_KEY_GMO, out, sorted(empty))
+    notes = [f"GMO: 営業日{len(all_targets)}日中{len(out)}日(新規取得{fetched}日)" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
+    return out, notes, partial
+
+
+# ---------------------------------------------------------------- 評価・報告
+
+def _trades(results: dict, key: str) -> list[dict]:
+    return [results[d][key] for d in sorted(results) if results[d][key] is not None]
+
+
+def _line(label: str, trades: list[dict]) -> str:
+    nets = [t["net"] for t in trades]
+    st = stats(nets)
+    if st["n"] < 2:
+        return f"{label}: n{st['n']}"
+    half = len(nets) // 2
+    return (f"{label}: {st['mean']:+.1f}pips(勝率{st['win']:.0f}%,t{st['t']:+.1f},n{st['n']}) "
+            f"前半/後半 {statistics.mean(nets[:half]):+.1f}/{statistics.mean(nets[half:]):+.1f}")
+
+
+def build_report(fx: dict, gmo: dict, header: str) -> str:
+    lines = [header, f"営業日: FXCM {len(fx)}日・GMO {len(gmo)}日 / 表記: 手数料込みの平均pips(勝率,t値,取引数)"]
+    candidates = []
+    for name, k15, k1 in (("P1 損切りなし", "p1_15", "p1_1"), ("P2 損切り=ボックス反対側", "p2_15", "p2_1")):
+        t_fx, t_gmo = _trades(fx, k1), _trades(gmo, k1)
+        pooled = sorted(t_fx + t_gmo, key=lambda t: t["day"])
+        ref = sorted(_trades(fx, k15) + _trades(gmo, k15), key=lambda t: t["day"])
+        lines += ["", f"■{name}(1分足)", "  " + _line("2012-18(FXCM)", t_fx), "  " + _line("2023-(GMO)", t_gmo), "  " + _line("合算", pooled)]
+        lines.append("  " + _line("参考:15分足の合算", ref))
+        if k1 == "p1_1":
+            same = len(ref) == len(pooled) and all(abs(a["net"] - b["net"]) < 1e-9 for a, b in zip(ref, pooled))
+            lines.append("  整合確認(P1は15分足と一致するはず): " + ("一致" if same else "不一致(要調査)"))
+        if len(pooled) < 30:
+            lines.append("  取引が少なく判定できません")
+            continue
+        nets = [t["net"] for t in pooled]
+        st = stats(nets)
+        half = len(nets) // 2
+        worse = statistics.mean(x - 1.0 for x in nets)
+        p = direction_permutation_p(pooled)
+        lo, hi = bootstrap_ci(nets, 3000)
+        by_year: dict[int, list[float]] = {}
+        for t in pooled:
+            by_year.setdefault(t["day"].year, []).append(t["net"])
+        lines.append("  年別: " + " ".join(f"{y}:{statistics.mean(v):+.1f}" for y, v in sorted(by_year.items())))
+        lines.append(f"  95%信頼区間[{lo:+.1f},{hi:+.1f}] 0.5pips悪化時{worse:+.1f} 方向検定p={p:.3f} 損切り{sum(1 for t in pooled if t['stopped']) / len(pooled) * 100:.0f}%")
+        checks = [
+            ("合算t≥2.5", st["t"] >= 2.5),
+            ("2期間とも平均がプラス", bool(t_fx) and bool(t_gmo) and stats([t['net'] for t in t_fx])["mean"] > 0 and stats([t['net'] for t in t_gmo])["mean"] > 0),
+            ("前半後半ともプラス", statistics.mean(nets[:half]) > 0 and statistics.mean(nets[half:]) > 0),
+            ("0.5pips悪化でもプラス", worse > 0),
+            ("方向検定p<0.01", p < 0.01),
+        ]
+        ng = [n for n, ok in checks if not ok]
+        lines.append("  " + ("5項目すべて達成" if not ng else "未達: " + "、".join(ng)))
+        if not ng:
+            candidates.append(name)
+    lines += ["", "■事前に決めた5条件をすべて満たした候補(1分足): " + (", ".join(candidates) if candidates else "なし"),
+              "※2パターン×2期間を見た結果。達成しても偶然の可能性は残る。1分足の中の順序は不明。英国の祝日は除外していない。"]
+    return "\n".join(lines)
+
+
+def run_london_1min(gmo_days: int):
+    started = time.monotonic()
+    notify(f"🧪 ロンドン・ブレイクアウトの1分足での厳密検証を開始します(FXCM 2012〜2018年と、GMO直近{gmo_days}日)。約40分かかります。")
+    fx, notes1, partial1 = fetch_fxcm_results(7)
+    gmo, notes2, partial2 = fetch_gmo_results(gmo_days)
+    for note in notes1 + notes2:
+        logger.info("[LONDON1] %s", note)
+    if len(fx) < MIN_DAYS_FOR_PARTIAL or len(gmo) < MIN_DAYS_FOR_PARTIAL:
+        raise RuntimeError(f"取得できた営業日が少なすぎます(FXCM {len(fx)}日・GMO {len(gmo)}日): " + " / ".join(notes1 + notes2)[:300])
+    report = build_report(fx, gmo, "USD/JPY ロンドン・ブレイクアウト(東京ボックス)1分足での厳密検証")
+    if partial1 or partial2:
+        report += "\n※取得が途中で止まった期間があります: " + " / ".join(n for n in notes1 + notes2 if "途中で停止" in n)
+    report += f"\n(所要{time.monotonic() - started:.0f}秒)"
+    for line in report.splitlines():
+        logger.info("[LONDON1] %s", line)
+    chunk, chunks = [], []
+    for line in report.splitlines():
+        if sum(len(x) + 1 for x in chunk) + len(line) > 1500:
+            chunks.append("\n".join(chunk))
+            chunk = []
+        chunk.append(line)
+    chunks.append("\n".join(chunk))
+    for text in chunks:
+        notify(text)
+        time.sleep(1.0)
+
+
+def _safe_run(gmo_days: int):
+    try:
+        run_london_1min(gmo_days)
+    except Exception as exc:
+        logger.exception("[LONDON1] 検証に失敗しました")
+        notify(f"ロンドン・ブレイクアウト(1分足)の検証に失敗しました: {_describe_error(exc)}", level="error")
+
+
+def run_london_1min_in_background(gmo_days: int):
+    threading.Thread(target=_safe_run, args=(gmo_days,), daemon=True, name="london-1min").start()
