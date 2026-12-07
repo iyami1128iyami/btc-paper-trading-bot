@@ -208,6 +208,15 @@ NAKANE_OBSERVE = _get_int("NAKANE_OBSERVE", "0")
 if NAKANE_OBSERVE not in (0, 1):
     raise RuntimeError(f"NAKANE_OBSERVE は0か1にしてください(現在の値: {NAKANE_OBSERVE})")
 
+# 1以上にすると、起動後、ロンドン・ブレイクアウト(P2)の負け原因の診断(ボックス幅別・曜日別・時間帯別・ゴトー日別)を1回実行する(観察のみ)。
+# 値はGMOコインの1分足を取得する日数(最大1100)。FXCMの年数は LONDON_1MIN_FXCM_YEARS を使う。0なら無効。
+# LONDON_1MIN_DAYS・LONDON_BREAKOUT_DAYSと同時に有効にしない(メモリが足りなくなる)。
+LONDON_DIAG_DAYS = _get_int("LONDON_DIAG_DAYS", "0")
+if not 0 <= LONDON_DIAG_DAYS <= 1100:
+    raise RuntimeError(f"LONDON_DIAG_DAYS は0〜1100の整数にしてください(現在の値: {LONDON_DIAG_DAYS})")
+if LONDON_DIAG_DAYS > 0 and (LONDON_1MIN_DAYS > 0 or LONDON_BREAKOUT_DAYS > 0):
+    raise RuntimeError("LONDON_DIAG_DAYS は LONDON_1MIN_DAYS・LONDON_BREAKOUT_DAYS と同時に有効にできません。どれか1つだけにしてください")
+
 # 1にすると、ロンドン・ブレイクアウトの「前向き観察ボット」を常駐させる(売買はしない)。
 # 毎営業日の終了後(UTC 17:30)にその日の1分足を取得して仮想取引を計算し、週の最終営業日に週報をTelegramへ通知する。0なら無効。
 LONDON_OBSERVE = _get_int("LONDON_OBSERVE", "0")
