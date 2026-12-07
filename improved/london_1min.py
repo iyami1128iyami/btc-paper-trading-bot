@@ -39,8 +39,8 @@ from improved.spread_probe import _describe_error
 
 logger = logging.getLogger(__name__)
 
-CACHE_KEY_FXCM = "london:cache:v2:1min:fxcm"
-CACHE_KEY_GMO = "london:cache:v2:1min:gmo"
+CACHE_KEY_FXCM = "london:cache:v3:1min:fxcm"
+CACHE_KEY_GMO = "london:cache:v3:1min:gmo"
 CACHE_MAX_BYTES = 8_000_000
 CACHE_TTL_SEC = 90 * 86400
 KEYS = ("p1_15", "p2_15", "p1_1", "p2_1")
@@ -63,7 +63,7 @@ def _last(minutes: dict, start: int):
     return None
 
 
-def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_level):
+def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_level, box_pips=None, delay_min=None):
     entry = e_v[4] if direction > 0 else e_v[0]                          # 買い=ASK始値、売り=BID始値
     entry_mid = (e_v[0] + e_v[4]) / 2
     exit_price, exit_mid, stopped = (x_v[0] if direction > 0 else x_v[4]), (x_v[0] + x_v[4]) / 2, False
@@ -84,7 +84,8 @@ def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_l
     net = gross - 2 * API_FEE_PIPS_PER_FILL
     mid_move = (exit_mid - entry_mid) / PIP
     return {"day": day, "direction": direction, "gross": gross, "net": net, "stopped": stopped,
-            "mid_move": mid_move, "cost": direction * mid_move - net}
+            "mid_move": mid_move, "cost": direction * mid_move - net,
+            "box_pips": box_pips, "delay_min": delay_min}                 # 負け原因の診断用(ボックス幅・ロンドン開始からの経過分)
 
 
 def trades_1min(day: date, minutes: dict):
@@ -94,6 +95,7 @@ def trades_1min(day: date, minutes: dict):
         return None
     hi = max((v[1] + v[5]) / 2 for v in box)
     lo = min((v[2] + v[6]) / 2 for v in box)
+    box_pips = (hi - lo) / PIP
     open_m, close_m = london_open_close_utc(day)
     out = {"p1_1": None, "p2_1": None}
     for m in range(open_m, open_m + WATCH_MINUTES, BAR):
@@ -111,8 +113,8 @@ def trades_1min(day: date, minutes: dict):
         if e is None or x is None:
             return out
         stop_level = lo if direction > 0 else hi
-        out["p1_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, False, None)
-        out["p2_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, True, stop_level)
+        out["p1_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, False, None, box_pips, m - open_m)
+        out["p2_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, True, stop_level, box_pips, m - open_m)
         return out
     return out
 
@@ -132,12 +134,14 @@ def day_results(day: date, minutes: dict):
 # ---------------------------------------------------------------- 保存(Redis)
 
 def _enc_trade(t):
-    return None if t is None else [t["day"].isoformat(), t["direction"], t["gross"], t["net"], 1 if t["stopped"] else 0, t["mid_move"], t["cost"]]
+    return None if t is None else [t["day"].isoformat(), t["direction"], t["gross"], t["net"], 1 if t["stopped"] else 0, t["mid_move"], t["cost"],
+                                   t.get("box_pips"), t.get("delay_min")]
 
 
 def _dec_trade(v):
     return None if v is None else {"day": date.fromisoformat(v[0]), "direction": v[1], "gross": v[2], "net": v[3],
-                                   "stopped": bool(v[4]), "mid_move": v[5], "cost": v[6]}
+                                   "stopped": bool(v[4]), "mid_move": v[5], "cost": v[6],
+                                   "box_pips": v[7] if len(v) > 7 else None, "delay_min": v[8] if len(v) > 8 else None}
 
 
 def _encode(results: dict, empty) -> bytes:
@@ -330,10 +334,8 @@ def build_report(fx: dict, gmo: dict, header: str) -> str:
     return "\n".join(lines)
 
 
-def run_london_1min(gmo_days: int, fxcm_years: int = 12):
-    started = time.monotonic()
-    last_year = fxcm.FIRST_YEAR + fxcm_years - 1
-    notify(f"🧪 ロンドン・ブレイクアウトの1分足での厳密検証を開始します(FXCM {fxcm.FIRST_YEAR}〜{last_year}年と、GMO直近{gmo_days}日)。約45分かかります。")
+def collect_results(gmo_days: int, fxcm_years: int):
+    """FXCM(2012年から数えてfxcm_years年)とGMO(直近gmo_days日)の1日ごとの結果を集める。GMOと重なるFXCMの日は除く。"""
     fx, notes1, partial1 = fetch_fxcm_results(fxcm_years)
     gmo, notes2, partial2 = fetch_gmo_results(gmo_days)
     if gmo:                                            # 重複を避ける: GMOの最初の日以降のFXCMの日は使わない
@@ -342,6 +344,14 @@ def run_london_1min(gmo_days: int, fxcm_years: int = 12):
             del fx[d]
         if dup:
             notes1.append(f"FXCMのうちGMOと重なる{len(dup)}日は除外")
+    return fx, gmo, notes1, notes2, partial1, partial2
+
+
+def run_london_1min(gmo_days: int, fxcm_years: int = 12):
+    started = time.monotonic()
+    last_year = fxcm.FIRST_YEAR + fxcm_years - 1
+    notify(f"🧪 ロンドン・ブレイクアウトの1分足での厳密検証を開始します(FXCM {fxcm.FIRST_YEAR}〜{last_year}年と、GMO直近{gmo_days}日)。約45分かかります。")
+    fx, gmo, notes1, notes2, partial1, partial2 = collect_results(gmo_days, fxcm_years)
     for note in notes1 + notes2:
         logger.info("[LONDON1] %s", note)
     if len(fx) < MIN_DAYS_FOR_PARTIAL or len(gmo) < MIN_DAYS_FOR_PARTIAL:
