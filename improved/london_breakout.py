@@ -254,11 +254,11 @@ def fetch_fxcm(years: int = 7):
 
 # ---------------------------------------------------------------- GMOコイン(公開API)
 
-def fetch_gmo_day(day: date):
+def fetch_gmo_day(day: date, symbol: str = SYMBOL):
     """UTCの日dayについて、{UTCの分: 8項目}を返す。GMOのdayファイルは日本時間6:00〜翌5:59で、UTCの同じ日の0:00〜20:59を含む。"""
     sides = {}
     for side in ("BID", "ASK"):
-        resp = requests.get(PUBLIC_API, params={"symbol": SYMBOL, "priceType": side, "interval": "1min", "date": f"{day:%Y%m%d}"}, timeout=20)
+        resp = requests.get(PUBLIC_API, params={"symbol": symbol, "priceType": side, "interval": "1min", "date": f"{day:%Y%m%d}"}, timeout=20)
         resp.raise_for_status()
         payload = resp.json()
         if payload.get("status") != 0:

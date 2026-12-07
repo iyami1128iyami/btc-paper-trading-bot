@@ -13,7 +13,7 @@
 使い方: LONDON_DIAG_DAYS に1以上(最大1100)を設定して起動すると、別スレッドで1回だけ実行する(0なら無効。終わったら0に戻す)。
  FXCMの年数は LONDON_1MIN_FXCM_YEARS(既定12)。LONDON_1MIN_DAYS・LONDON_BREAKOUT_DAYSと同時には使えない(メモリのため)。
 
-注意: 区分は合計17個あり、偶然でも、1〜2個は|t|が2を超えやすい。結果を見てから条件を足すと、偶然に合わせすぎる(過剰最適化)。
+注意: 区分は合計15個あり、偶然でも、1〜2個は|t|が2を超えやすい。結果を見てから条件を足すと、偶然に合わせすぎる(過剰最適化)。
  絞り込みを採用する場合は、別のデータ(前向き観察など)で検証すること。標準誤差(±)の範囲に収まる差は、偶然と区別できない。
 """
 
@@ -88,7 +88,7 @@ def build_diag_report(trades: list[dict], fx_days: int, gmo_days: int) -> str:
         lines.append(_fmt_bucket(label, [t for t in known if lo <= t["delay_min"] < hi]))
     lines += ["", "【4】ゴトー日 / ゴトー日以外", _fmt_bucket("ゴトー日", [t for t in trades if t["day"] in gotobi]),
               _fmt_bucket("ゴトー日以外", [t for t in trades if t["day"] not in gotobi]), "",
-              "※観察用です。区分は17個あり、偶然でも1〜2個は|t|>2になりやすい。±の範囲に収まる差は、偶然と区別できません。",
+              "※観察用です。区分は15個あり、偶然でも1〜2個は|t|>2になりやすい。±の範囲に収まる差は、偶然と区別できません。",
               "  結果を見てから条件を足すと、偶然に合わせすぎます。採用するなら、別データ(前向き観察など)で検証してください。"]
     return "\n".join(lines)
 

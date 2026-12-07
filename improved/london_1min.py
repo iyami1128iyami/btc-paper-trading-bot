@@ -24,7 +24,10 @@ import statistics
 import threading
 import time
 import zlib
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+
+import requests
 
 from improved import nakane_fxcm as fxcm
 from improved.breakout_compare import direction_permutation_p
@@ -47,6 +50,28 @@ KEYS = ("p1_15", "p2_15", "p1_1", "p2_1")
 NEW_YEARS = (2019, 2022)                             # 前回の検証で空白だった期間(FXCMで埋める)。結果を別に表示する
 
 
+@dataclass(frozen=True)
+class Pair:
+    """通貨ペアごとの違い(GMOの銘柄名・FXCMの銘柄名・1pipsの価格幅)。既定はドル円で、保存の名前も従来のまま。"""
+    label: str = "USD/JPY"
+    gmo_symbol: str = "USD_JPY"
+    fxcm_symbol: str = "USDJPY"
+    pip: float = PIP
+
+    @property
+    def key_fxcm(self) -> str:
+        return CACHE_KEY_FXCM if self.fxcm_symbol == "USDJPY" else f"london:cache:v3:1min:{self.fxcm_symbol.lower()}:fxcm"
+
+    @property
+    def key_gmo(self) -> str:
+        return CACHE_KEY_GMO if self.fxcm_symbol == "USDJPY" else f"london:cache:v3:1min:{self.fxcm_symbol.lower()}:gmo"
+
+
+USDJPY = Pair()
+EURUSD = Pair("EUR/USD", "EUR_USD", "EURUSD", 0.0001)
+GBPUSD = Pair("GBP/USD", "GBP_USD", "GBPUSD", 0.0001)
+
+
 # ---------------------------------------------------------------- 1日ぶんの取引(1分足)
 
 def _first(minutes: dict, start: int):
@@ -63,7 +88,7 @@ def _last(minutes: dict, start: int):
     return None
 
 
-def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_level, box_pips=None, delay_min=None):
+def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_level, box_pips=None, delay_min=None, pip=PIP):
     entry = e_v[4] if direction > 0 else e_v[0]                          # 買い=ASK始値、売り=BID始値
     entry_mid = (e_v[0] + e_v[4]) / 2
     exit_price, exit_mid, stopped = (x_v[0] if direction > 0 else x_v[4]), (x_v[0] + x_v[4]) / 2, False
@@ -80,22 +105,22 @@ def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_l
                 exit_price = b[4] if b[4] >= stop_level else stop_level
                 exit_mid, stopped = exit_price - (b[4] - b[0]) / 2, True
                 break
-    gross = direction * (exit_price - entry) / PIP
+    gross = direction * (exit_price - entry) / pip
     net = gross - 2 * API_FEE_PIPS_PER_FILL
-    mid_move = (exit_mid - entry_mid) / PIP
+    mid_move = (exit_mid - entry_mid) / pip
     return {"day": day, "direction": direction, "gross": gross, "net": net, "stopped": stopped,
             "mid_move": mid_move, "cost": direction * mid_move - net,
             "box_pips": box_pips, "delay_min": delay_min}                 # 負け原因の診断用(ボックス幅・ロンドン開始からの経過分)
 
 
-def trades_1min(day: date, minutes: dict):
+def trades_1min(day: date, minutes: dict, pip: float = PIP):
     """1日ぶんの1分足から、1分足の結果(p1_1,p2_1)を出す。ボックスが作れない日はNone(日ごと除外)。"""
     box = [v for m, v in minutes.items() if m < BOX_END]
     if len(box) < BOX_END * MIN_BOX_RATIO:
         return None
     hi = max((v[1] + v[5]) / 2 for v in box)
     lo = min((v[2] + v[6]) / 2 for v in box)
-    box_pips = (hi - lo) / PIP
+    box_pips = (hi - lo) / pip
     open_m, close_m = london_open_close_utc(day)
     out = {"p1_1": None, "p2_1": None}
     for m in range(open_m, open_m + WATCH_MINUTES, BAR):
@@ -113,21 +138,24 @@ def trades_1min(day: date, minutes: dict):
         if e is None or x is None:
             return out
         stop_level = lo if direction > 0 else hi
-        out["p1_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, False, None, box_pips, m - open_m)
-        out["p2_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, True, stop_level, box_pips, m - open_m)
+        out["p1_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, False, None, box_pips, m - open_m, pip)
+        out["p2_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, True, stop_level, box_pips, m - open_m, pip)
         return out
     return out
 
 
-def day_results(day: date, minutes: dict):
-    """1分足の結果と、同じデータの15分足の結果(参考)を、1日ぶん出す。ボックスが作れない日はNone。"""
-    r1 = trades_1min(day, minutes)
+def day_results(day: date, minutes: dict, pip: float = PIP):
+    """1分足の結果と、同じデータの15分足の結果(参考。円ペアのみ)を、1日ぶん出す。ボックスが作れない日はNone。"""
+    r1 = trades_1min(day, minutes, pip)
     if r1 is None:
         return None
-    dd = build_day(minutes)
     r = dict(r1)
-    r["p1_15"] = trade_day(day, dd, False, False) if dd else None
-    r["p2_15"] = trade_day(day, dd, True, False) if dd else None
+    if pip == PIP:
+        dd = build_day(minutes)
+        r["p1_15"] = trade_day(day, dd, False, False) if dd else None
+        r["p2_15"] = trade_day(day, dd, True, False) if dd else None
+    else:                                                  # 15分足の参考計算は、円ペアの1pips=0.01を前提にしているため、他の通貨ペアでは出さない
+        r["p1_15"] = r["p2_15"] = None
     return r
 
 
@@ -187,11 +215,33 @@ def save_cache(key: str, results: dict, empty) -> None:
 
 # ---------------------------------------------------------------- 取得(FXCMは週ごと、GMOは日ごと。取得したらすぐ結果に縮める)
 
-def fetch_fxcm_results(years: int = 7):
-    cached, empty = load_cache(CACHE_KEY_FXCM)
+def _fxcm_week(pair: Pair, year: int, week: int) -> bytes:
+    """FXCMの週ごとのファイル。ドル円は既存の取得関数、それ以外はURLの銘柄名だけ差し替える。"""
+    if pair.fxcm_symbol == "USDJPY":
+        return fxcm.fetch_week_retry(year, week)
+    url = fxcm.URL.replace("USDJPY", pair.fxcm_symbol).format(year=year, week=week)
+    last_exc = None
+    for attempt in range(len(fxcm.RETRY_BACKOFF_SEC) + 1):
+        try:
+            resp = requests.get(url, timeout=60)
+            if resp.status_code == 404:
+                raise fxcm.NotFound(f"{pair.fxcm_symbol} {year}年{week}週")
+            resp.raise_for_status()
+            return resp.content
+        except fxcm.NotFound:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt < len(fxcm.RETRY_BACKOFF_SEC):
+                time.sleep(fxcm.RETRY_BACKOFF_SEC[attempt])
+    raise last_exc
+
+
+def fetch_fxcm_results(years: int = 7, pair: Pair = USDJPY):
+    cached, empty = load_cache(pair.key_fxcm)
     last_year = fxcm.FIRST_YEAR + years - 1
     if cached and max(cached) >= date(last_year, 12, 1):
-        return cached, [f"FXCM: 保存済みの結果を使用、営業日{len(cached)}日"], False
+        return cached, [f"FXCM {pair.label}: 保存済みの結果を使用、営業日{len(cached)}日"], False
     fmt = fxcm.probe_format()
     results: dict = {}
     empty = set()
@@ -200,7 +250,7 @@ def fetch_fxcm_results(years: int = 7):
 
     def finalize(before):
         for d in sorted(k for k in raw_days if before is None or k < before):
-            r = day_results(d, raw_days.pop(d))
+            r = day_results(d, raw_days.pop(d), pair.pip)
             if r is None:
                 empty.add(d)
             else:
@@ -209,7 +259,7 @@ def fetch_fxcm_results(years: int = 7):
     for year in range(fxcm.FIRST_YEAR, fxcm.FIRST_YEAR + years):
         for week in range(1, 54):
             try:
-                raw = fxcm.fetch_week_retry(year, week)
+                raw = _fxcm_week(pair, year, week)
                 consecutive = 0
                 part, _, _ = parse_week_full(raw, fmt)
                 del raw
@@ -229,28 +279,29 @@ def fetch_fxcm_results(years: int = 7):
                     break
             time.sleep(fxcm.REQUEST_SLEEP_SEC)
         gc.collect()
-        logger.info("[LONDON1] FXCM %d年まで取得(ファイル%d本、なし%d本、失敗%d件、結果%d日)", year, ok, missing, len(failures), len(results))
+        logger.info("[LONDON1] FXCM %s %d年まで取得(ファイル%d本、なし%d本、失敗%d件、結果%d日)", pair.label, year, ok, missing, len(failures), len(results))
         if partial:
             break
     finalize(None)
     gc.collect()
-    notes = [f"FXCM: ファイル{ok}本(なし{missing}本)、営業日{len(results)}日" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
+    notes = [f"FXCM {pair.label}: ファイル{ok}本(なし{missing}本)、営業日{len(results)}日" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
     if not partial:
-        save_cache(CACHE_KEY_FXCM, results, empty)
+        save_cache(pair.key_fxcm, results, empty)
     return results, notes, partial
 
 
-def fetch_gmo_results(days: int):
+def fetch_gmo_results(days: int, pair: Pair = USDJPY):
     end = datetime.now(timezone.utc).date() - timedelta(days=1)
     start = max(DATA_START, end - timedelta(days=days - 1))
     all_targets = [d for d in (start + timedelta(days=i) for i in range((end - start).days + 1)) if is_business_day(d)]
-    cached, empty = load_cache(CACHE_KEY_GMO)
+    cached, empty = load_cache(pair.key_gmo)
     out = {d: v for d, v in cached.items() if d >= start}
     targets = [d for d in all_targets if d not in out and d not in empty]
     failures, consecutive, partial, fetched = [], 0, False, 0
     for i, day in enumerate(targets):
         try:
-            r = day_results(day, fetch_gmo_day(day))
+            minutes = fetch_gmo_day(day) if pair.gmo_symbol == "USD_JPY" else fetch_gmo_day(day, pair.gmo_symbol)
+            r = day_results(day, minutes, pair.pip)
             consecutive = 0
             fetched += 1
             if r is None:
@@ -264,10 +315,10 @@ def fetch_gmo_results(days: int):
                 partial = True
                 break
         if (i + 1) % 100 == 0:
-            logger.info("[LONDON1] GMO %d/%d日(取得%d・失敗%d)", i + 1, len(targets), fetched, len(failures))
-            save_cache(CACHE_KEY_GMO, out, sorted(empty))
-    save_cache(CACHE_KEY_GMO, out, sorted(empty))
-    notes = [f"GMO: 営業日{len(all_targets)}日中{len(out)}日(新規取得{fetched}日)" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
+            logger.info("[LONDON1] GMO %s %d/%d日(取得%d・失敗%d)", pair.label, i + 1, len(targets), fetched, len(failures))
+            save_cache(pair.key_gmo, out, sorted(empty))
+    save_cache(pair.key_gmo, out, sorted(empty))
+    notes = [f"GMO {pair.label}: 営業日{len(all_targets)}日中{len(out)}日(新規取得{fetched}日)" + ("、連続失敗のため途中で停止" if partial else "")] + failures[:3]
     return out, notes, partial
 
 
@@ -334,10 +385,10 @@ def build_report(fx: dict, gmo: dict, header: str) -> str:
     return "\n".join(lines)
 
 
-def collect_results(gmo_days: int, fxcm_years: int):
+def collect_results(gmo_days: int, fxcm_years: int, pair: Pair = USDJPY):
     """FXCM(2012年から数えてfxcm_years年)とGMO(直近gmo_days日)の1日ごとの結果を集める。GMOと重なるFXCMの日は除く。"""
-    fx, notes1, partial1 = fetch_fxcm_results(fxcm_years)
-    gmo, notes2, partial2 = fetch_gmo_results(gmo_days)
+    fx, notes1, partial1 = fetch_fxcm_results(fxcm_years, pair)
+    gmo, notes2, partial2 = fetch_gmo_results(gmo_days, pair)
     if gmo:                                            # 重複を避ける: GMOの最初の日以降のFXCMの日は使わない
         dup = [d for d in fx if d >= min(gmo)]
         for d in dup:
