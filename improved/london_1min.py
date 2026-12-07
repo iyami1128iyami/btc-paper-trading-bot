@@ -44,6 +44,7 @@ CACHE_KEY_GMO = "london:cache:v2:1min:gmo"
 CACHE_MAX_BYTES = 8_000_000
 CACHE_TTL_SEC = 90 * 86400
 KEYS = ("p1_15", "p2_15", "p1_1", "p2_1")
+NEW_YEARS = (2019, 2022)                             # 前回の検証で空白だった期間(FXCMで埋める)。結果を別に表示する
 
 
 # ---------------------------------------------------------------- 1日ぶんの取引(1分足)
@@ -289,7 +290,12 @@ def build_report(fx: dict, gmo: dict, header: str) -> str:
         t_fx, t_gmo = _trades(fx, k1), _trades(gmo, k1)
         pooled = sorted(t_fx + t_gmo, key=lambda t: t["day"])
         ref = sorted(_trades(fx, k15) + _trades(gmo, k15), key=lambda t: t["day"])
-        lines += ["", f"■{name}(1分足)", "  " + _line("2012-18(FXCM)", t_fx), "  " + _line("2023-(GMO)", t_gmo), "  " + _line("合算", pooled)]
+        fx_label = f"{min(fx).year}-{max(fx).year}(FXCM)" if fx else "FXCM"
+        gmo_label = f"{min(gmo).year}-(GMO)" if gmo else "GMO"
+        lines += ["", f"■{name}(1分足)", "  " + _line(fx_label, t_fx), "  " + _line(gmo_label, t_gmo), "  " + _line("合算", pooled)]
+        t_new = [t for t in t_fx if NEW_YEARS[0] <= t["day"].year <= NEW_YEARS[1]]
+        if t_new:
+            lines.append("  " + _line(f"うち{NEW_YEARS[0]}-{str(NEW_YEARS[1])[2:]}(今回追加)", t_new))
         lines.append("  " + _line("参考:15分足の合算", ref))
         if k1 == "p1_1":
             same = len(ref) == len(pooled) and all(abs(a["net"] - b["net"]) < 1e-9 for a, b in zip(ref, pooled))
@@ -324,11 +330,18 @@ def build_report(fx: dict, gmo: dict, header: str) -> str:
     return "\n".join(lines)
 
 
-def run_london_1min(gmo_days: int):
+def run_london_1min(gmo_days: int, fxcm_years: int = 12):
     started = time.monotonic()
-    notify(f"🧪 ロンドン・ブレイクアウトの1分足での厳密検証を開始します(FXCM 2012〜2018年と、GMO直近{gmo_days}日)。約40分かかります。")
-    fx, notes1, partial1 = fetch_fxcm_results(7)
+    last_year = fxcm.FIRST_YEAR + fxcm_years - 1
+    notify(f"🧪 ロンドン・ブレイクアウトの1分足での厳密検証を開始します(FXCM {fxcm.FIRST_YEAR}〜{last_year}年と、GMO直近{gmo_days}日)。約45分かかります。")
+    fx, notes1, partial1 = fetch_fxcm_results(fxcm_years)
     gmo, notes2, partial2 = fetch_gmo_results(gmo_days)
+    if gmo:                                            # 重複を避ける: GMOの最初の日以降のFXCMの日は使わない
+        dup = [d for d in fx if d >= min(gmo)]
+        for d in dup:
+            del fx[d]
+        if dup:
+            notes1.append(f"FXCMのうちGMOと重なる{len(dup)}日は除外")
     for note in notes1 + notes2:
         logger.info("[LONDON1] %s", note)
     if len(fx) < MIN_DAYS_FOR_PARTIAL or len(gmo) < MIN_DAYS_FOR_PARTIAL:
@@ -351,13 +364,13 @@ def run_london_1min(gmo_days: int):
         time.sleep(1.0)
 
 
-def _safe_run(gmo_days: int):
+def _safe_run(gmo_days: int, fxcm_years: int):
     try:
-        run_london_1min(gmo_days)
+        run_london_1min(gmo_days, fxcm_years)
     except Exception as exc:
         logger.exception("[LONDON1] 検証に失敗しました")
         notify(f"ロンドン・ブレイクアウト(1分足)の検証に失敗しました: {_describe_error(exc)}", level="error")
 
 
-def run_london_1min_in_background(gmo_days: int):
-    threading.Thread(target=_safe_run, args=(gmo_days,), daemon=True, name="london-1min").start()
+def run_london_1min_in_background(gmo_days: int, fxcm_years: int = 12):
+    threading.Thread(target=_safe_run, args=(gmo_days, fxcm_years), daemon=True, name="london-1min").start()
