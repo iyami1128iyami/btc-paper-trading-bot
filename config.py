@@ -217,6 +217,15 @@ if not 0 <= LONDON_DIAG_DAYS <= 1100:
 if LONDON_DIAG_DAYS > 0 and (LONDON_1MIN_DAYS > 0 or LONDON_BREAKOUT_DAYS > 0):
     raise RuntimeError("LONDON_DIAG_DAYS は LONDON_1MIN_DAYS・LONDON_BREAKOUT_DAYS と同時に有効にできません。どれか1つだけにしてください")
 
+# 1以上にすると、起動後、EUR/USD・GBP/USDでのロンドン・ブレイクアウト(P2・1分足。ドル円と同一ルール)の検証を1回実行する。
+# 値はGMOコインの1分足を取得する日数(最大1100)。FXCMの年数は LONDON_1MIN_FXCM_YEARS を使う。0なら無効。
+# LONDON_1MIN_DAYS・LONDON_BREAKOUT_DAYS・LONDON_DIAG_DAYSと同時に有効にしない(メモリが足りなくなる)。
+LONDON_MULTI_DAYS = _get_int("LONDON_MULTI_DAYS", "0")
+if not 0 <= LONDON_MULTI_DAYS <= 1100:
+    raise RuntimeError(f"LONDON_MULTI_DAYS は0〜1100の整数にしてください(現在の値: {LONDON_MULTI_DAYS})")
+if LONDON_MULTI_DAYS > 0 and (LONDON_1MIN_DAYS > 0 or LONDON_BREAKOUT_DAYS > 0 or LONDON_DIAG_DAYS > 0):
+    raise RuntimeError("LONDON_MULTI_DAYS は LONDON_1MIN_DAYS・LONDON_BREAKOUT_DAYS・LONDON_DIAG_DAYS と同時に有効にできません。どれか1つだけにしてください")
+
 # 1にすると、ロンドン・ブレイクアウトの「前向き観察ボット」を常駐させる(売買はしない)。
 # 毎営業日の終了後(UTC 17:30)にその日の1分足を取得して仮想取引を計算し、週の最終営業日に週報をTelegramへ通知する。0なら無効。
 LONDON_OBSERVE = _get_int("LONDON_OBSERVE", "0")
