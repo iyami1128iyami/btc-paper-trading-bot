@@ -192,6 +192,10 @@ if not 0 <= LONDON_BREAKOUT_DAYS <= 1100:
 # 1以上にすると、起動後、ロンドン・ブレイクアウトの「1分足での厳密検証」を1回実行する(損切りを1分足で判定。P1・P2のみ)。
 # 値は、GMOコインの1分足を取得する日数(最大1100)。FXCMの2012〜2018年と合わせて検証する(約40分)。0なら無効。
 # LONDON_BREAKOUT_DAYSと同時に有効にしない(メモリが足りなくなる)。
+# LONDON_1MIN_FXCM_YEARS は、FXCMを2012年から数えて何年ぶん使うか(既定12=2012〜2023年。前回の空白だった2019〜2022年を含む)。GMOと重なる日は自動で除外する。
+LONDON_1MIN_FXCM_YEARS = _get_int("LONDON_1MIN_FXCM_YEARS", "12")
+if not 1 <= LONDON_1MIN_FXCM_YEARS <= 12:
+    raise RuntimeError(f"LONDON_1MIN_FXCM_YEARS は1〜12の整数にしてください(現在の値: {LONDON_1MIN_FXCM_YEARS})")
 LONDON_1MIN_DAYS = _get_int("LONDON_1MIN_DAYS", "0")
 if not 0 <= LONDON_1MIN_DAYS <= 1100:
     raise RuntimeError(f"LONDON_1MIN_DAYS は0〜1100の整数にしてください(現在の値: {LONDON_1MIN_DAYS})")
@@ -203,6 +207,12 @@ if LONDON_1MIN_DAYS > 0 and LONDON_BREAKOUT_DAYS > 0:
 NAKANE_OBSERVE = _get_int("NAKANE_OBSERVE", "0")
 if NAKANE_OBSERVE not in (0, 1):
     raise RuntimeError(f"NAKANE_OBSERVE は0か1にしてください(現在の値: {NAKANE_OBSERVE})")
+
+# 1にすると、ロンドン・ブレイクアウトの「前向き観察ボット」を常駐させる(売買はしない)。
+# 毎営業日の終了後(UTC 17:30)にその日の1分足を取得して仮想取引を計算し、週の最終営業日に週報をTelegramへ通知する。0なら無効。
+LONDON_OBSERVE = _get_int("LONDON_OBSERVE", "0")
+if LONDON_OBSERVE not in (0, 1):
+    raise RuntimeError(f"LONDON_OBSERVE は0か1にしてください(現在の値: {LONDON_OBSERVE})")
 
 # 日足モメンタム検証の種類: "diag"=負けた原因の診断(銘柄別の寄与・分布・損切りの効果・データの異常)、
 # "compare"=戦略のパターン比較
