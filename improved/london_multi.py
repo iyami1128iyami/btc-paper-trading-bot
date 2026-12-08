@@ -27,6 +27,7 @@ import time
 
 from improved.breakout_compare import direction_permutation_p
 from improved.london_1min import EURUSD, GBPUSD, Pair, _line, _trades, collect_results
+from improved.london_loss_anatomy import _p2_trades, scenario_lines
 from improved.nakane_compare import API_FEE_PIPS_PER_FILL, bootstrap_ci, stats
 from improved.notifier import notify
 from improved.spread_probe import _describe_error
@@ -69,6 +70,8 @@ def evaluate_pair(pair: Pair, fx: dict, gmo: dict) -> tuple[str, bool]:
     ]
     ng = [name for name, ok in checks if not ok]
     lines.append("  " + ("5項目すべて達成" if not ng else "未達: " + "、".join(ng)))
+    lines.append("  追試(ドル円の解剖で見た早期撤退3案を、そのまま当てる。基準との差。平均[95%信頼区間]):")
+    lines += scenario_lines(_p2_trades(fx, gmo), indent="    ")
     return "\n".join(lines), not ng
 
 

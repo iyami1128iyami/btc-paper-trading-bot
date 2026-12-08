@@ -42,8 +42,8 @@ from improved.spread_probe import _describe_error
 
 logger = logging.getLogger(__name__)
 
-CACHE_KEY_FXCM = "london:cache:v3:1min:fxcm"
-CACHE_KEY_GMO = "london:cache:v3:1min:gmo"
+CACHE_KEY_FXCM = "london:cache:v4:1min:fxcm"
+CACHE_KEY_GMO = "london:cache:v4:1min:gmo"
 CACHE_MAX_BYTES = 8_000_000
 CACHE_TTL_SEC = 90 * 86400
 KEYS = ("p1_15", "p2_15", "p1_1", "p2_1")
@@ -60,11 +60,11 @@ class Pair:
 
     @property
     def key_fxcm(self) -> str:
-        return CACHE_KEY_FXCM if self.fxcm_symbol == "USDJPY" else f"london:cache:v3:1min:{self.fxcm_symbol.lower()}:fxcm"
+        return CACHE_KEY_FXCM if self.fxcm_symbol == "USDJPY" else f"london:cache:v4:1min:{self.fxcm_symbol.lower()}:fxcm"
 
     @property
     def key_gmo(self) -> str:
-        return CACHE_KEY_GMO if self.fxcm_symbol == "USDJPY" else f"london:cache:v3:1min:{self.fxcm_symbol.lower()}:gmo"
+        return CACHE_KEY_GMO if self.fxcm_symbol == "USDJPY" else f"london:cache:v4:1min:{self.fxcm_symbol.lower()}:gmo"
 
 
 USDJPY = Pair()
@@ -113,6 +113,99 @@ def _trade(day, direction, entry_m, e_v, x_v, minutes, close_m, use_stop, stop_l
             "box_pips": box_pips, "delay_min": delay_min}                 # 負け原因の診断用(ボックス幅・ロンドン開始からの経過分)
 
 
+# ---------------------------------------------------------------- 負けトレードの挙動(解剖)用の追加項目(P2のみ。事前固定の3案)
+TIMEOUT_MINUTES = 60                                 # 案②: エントリーから60分で、含み益が下の値未満なら成行で撤退
+TIMEOUT_MIN_PROFIT_PIPS = 3.0
+BREAKEVEN_TRIGGER_PIPS = 10.0                        # 案③: 含み益がこの値に届いたら、逆指値を建て値へ引き上げる
+ANATOMY_KEYS = ("mfe_pips", "pnl_30m", "pnl_60m", "reentered_box", "reentry_net", "timeout_net", "be_net")
+
+
+def _mtm(direction, entry, row, pip):
+    """その1分足の始値で即決済した場合の、手数料込みの損益(pips)。"""
+    px = row[0] if direction > 0 else row[4]
+    return direction * (px - entry) / pip - 2 * API_FEE_PIPS_PER_FILL
+
+
+def _fav(direction, entry, row, pip):
+    """その1分足の中の最大含み益(pips・手数料控除前)。買い=BID高値、売り=ASK安値。"""
+    px = row[1] if direction > 0 else row[6]
+    return direction * (px - entry) / pip
+
+
+def _hit(direction, row, level):
+    return (direction > 0 and row[2] <= level) or (direction < 0 and row[5] >= level)
+
+
+def _stop_px(direction, row, level):
+    """損切りに触れた足での約定価格(始値がすでに越えていれば始値)。"""
+    return (row[0] if row[0] <= level else level) if direction > 0 else (row[4] if row[4] >= level else level)
+
+
+def anatomy_fields(direction, entry, e_m, nominal_m, close_m, minutes, stop_level, hi, lo, pip, default_exit):
+    """P2の1取引について、含み益の最大(MFE)・30分/60分時点の損益・ボックス内回帰の有無と、3つの早期撤退案の結果(手数料込みpips)を出す。
+    案①: エントリー後、15分足の終値がボックス内に戻ったら、次の1分足の始値で撤退 / 案②: 60分時点の含み益が+3pips未満なら撤退 / 案③: +10pips到達で逆指値を建て値へ。"""
+    fee2 = 2 * API_FEE_PIPS_PER_FILL
+    net = lambda px: direction * (px - entry) / pip - fee2
+    # 基準(P2そのもの): MFEと、損切りに触れた分(なければNone)
+    mfe, stop_k, base_exit = 0.0, None, default_exit
+    for k in range(e_m, close_m):
+        r = minutes.get(k)
+        if r is None:
+            continue
+        mfe = max(mfe, _fav(direction, entry, r, pip))
+        if _hit(direction, r, stop_level):
+            base_exit, stop_k = _stop_px(direction, r, stop_level), k
+            break
+    base_net = net(base_exit)
+
+    def at(offset):                                       # エントリー(名目)からoffset分後の、始値で決済した場合の損益
+        t = nominal_m + offset
+        if stop_k is not None and stop_k < t:
+            return base_net
+        return _mtm(direction, entry, minutes[t], pip) if (t in minutes and t < close_m) else base_net
+
+    reentry_exit, reentered = default_exit, False
+    for k in range(e_m, close_m):
+        r = minutes.get(k)
+        if r is not None and _hit(direction, r, stop_level):
+            reentry_exit = _stop_px(direction, r, stop_level)
+            break
+        if (k - nominal_m + 1) % BAR == 0 and k + 1 < close_m:
+            last = _last(minutes, k - BAR + 1)
+            if last is not None and lo <= (last[3] + last[7]) / 2 <= hi:
+                reentered = True
+                nxt = minutes.get(k + 1)
+                if nxt is not None:
+                    reentry_exit = nxt[0] if direction > 0 else nxt[4]
+                    break
+
+    timeout_exit = default_exit
+    for k in range(e_m, close_m):
+        r = minutes.get(k)
+        if r is None:
+            continue
+        if _hit(direction, r, stop_level):
+            timeout_exit = _stop_px(direction, r, stop_level)
+            break
+        if k == nominal_m + TIMEOUT_MINUTES and _mtm(direction, entry, r, pip) < TIMEOUT_MIN_PROFIT_PIPS:
+            timeout_exit = r[0] if direction > 0 else r[4]
+            break
+
+    be_exit, cur_stop, armed = default_exit, stop_level, False
+    for k in range(e_m, close_m):
+        r = minutes.get(k)
+        if r is None:
+            continue
+        if _hit(direction, r, cur_stop):
+            be_exit = _stop_px(direction, r, cur_stop)
+            break
+        if not armed and _fav(direction, entry, r, pip) >= BREAKEVEN_TRIGGER_PIPS:
+            armed, cur_stop = True, entry
+
+    return {"mfe_pips": mfe, "pnl_30m": at(30), "pnl_60m": at(60), "reentered_box": reentered,
+            "reentry_net": net(reentry_exit), "timeout_net": net(timeout_exit), "be_net": net(be_exit), "base_net_check": base_net}
+
+
 def trades_1min(day: date, minutes: dict, pip: float = PIP):
     """1日ぶんの1分足から、1分足の結果(p1_1,p2_1)を出す。ボックスが作れない日はNone(日ごと除外)。"""
     box = [v for m, v in minutes.items() if m < BOX_END]
@@ -140,6 +233,9 @@ def trades_1min(day: date, minutes: dict, pip: float = PIP):
         stop_level = lo if direction > 0 else hi
         out["p1_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, False, None, box_pips, m - open_m, pip)
         out["p2_1"] = _trade(day, direction, e[0], e[1], x[1], minutes, close_m, True, stop_level, box_pips, m - open_m, pip)
+        entry_px = e[1][4] if direction > 0 else e[1][0]
+        out["p2_1"].update({k: v for k, v in anatomy_fields(direction, entry_px, e[0], entry_m, close_m, minutes, stop_level, hi, lo, pip,
+                                                            x[1][0] if direction > 0 else x[1][4]).items() if k in ANATOMY_KEYS})
         return out
     return out
 
@@ -163,13 +259,15 @@ def day_results(day: date, minutes: dict, pip: float = PIP):
 
 def _enc_trade(t):
     return None if t is None else [t["day"].isoformat(), t["direction"], t["gross"], t["net"], 1 if t["stopped"] else 0, t["mid_move"], t["cost"],
-                                   t.get("box_pips"), t.get("delay_min")]
+                                   t.get("box_pips"), t.get("delay_min")] + [
+        (None if t.get(k) is None else (1 if t[k] is True else 0 if t[k] is False else t[k])) for k in ANATOMY_KEYS]
 
 
 def _dec_trade(v):
     return None if v is None else {"day": date.fromisoformat(v[0]), "direction": v[1], "gross": v[2], "net": v[3],
                                    "stopped": bool(v[4]), "mid_move": v[5], "cost": v[6],
-                                   "box_pips": v[7] if len(v) > 7 else None, "delay_min": v[8] if len(v) > 8 else None}
+                                   "box_pips": v[7] if len(v) > 7 else None, "delay_min": v[8] if len(v) > 8 else None,
+                                   **{k: (v[9 + i] if len(v) > 9 + i else None) for i, k in enumerate(ANATOMY_KEYS)}}
 
 
 def _encode(results: dict, empty) -> bytes:
