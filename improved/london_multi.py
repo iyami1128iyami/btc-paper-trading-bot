@@ -1,5 +1,5 @@
 """
-EUR/USD・GBP/USD での、ロンドン・ブレイクアウト(P2: 損切り=東京ボックス反対側・1分足)の検証(別の通貨ペアでの再現確認)。
+他の通貨ペア(既定はEUR/USD・GBP/USD。環境変数 LONDON_MULTI_PAIRS で、円クロスのEUR/JPY・GBP/JPY・AUD/JPYなどにも変えられる)での、ロンドン・ブレイクアウト(P2: 損切り=東京ボックス反対側・1分足)の検証(別の通貨ペアでの再現確認)。
 
 目的: ドル円で見えたP2の弱い優位が、同じルールを「別の通貨ペア」に当てても出るかを見る。ルールは、ドル円と完全に同一(結果を見てからの変更はしない)。
  検証するのはP2だけ(1通貨ペアにつき1つの仮説)。事前に決めた5条件も、ドル円と同じ:
@@ -26,7 +26,7 @@ import threading
 import time
 
 from improved.breakout_compare import direction_permutation_p
-from improved.london_1min import EURUSD, GBPUSD, Pair, _line, _trades, collect_results
+from improved.london_1min import EURUSD, GBPUSD, PAIRS_BY_KEY, Pair, _line, _trades, collect_results
 from improved.london_loss_anatomy import _p2_trades, scenario_lines
 from improved.nakane_compare import API_FEE_PIPS_PER_FILL, bootstrap_ci, stats
 from improved.notifier import notify
@@ -75,13 +75,30 @@ def evaluate_pair(pair: Pair, fx: dict, gmo: dict) -> tuple[str, bool]:
     return "\n".join(lines), not ng
 
 
-def run_london_multi(gmo_days: int, fxcm_years: int = 12):
+def _pairs_from_names(names) -> tuple[Pair, ...]:
+    if not names:
+        return PAIRS
+    return tuple(PAIRS_BY_KEY[n.strip().upper()] for n in names if n.strip())
+
+
+def _reading_guide(pairs: tuple[Pair, ...]) -> list[str]:
+    """通貨ペアの種類に合わせた、結果を見る前に決めておいた読み方。"""
+    jpy = [p for p in pairs if p.label.endswith("/JPY")]
+    if len(jpy) == len(pairs) and len(pairs) >= 2:
+        return ["読み方(事前に固定): 円クロスの過半(3通貨なら2つ以上、2通貨なら両方)が5条件を達成 → 円ペア全般に優位がある材料(ただし円の共通要因で動くため、独立した確認ではない)。",
+                "達成なし → ドル円のP2は偶然の可能性がさらに高まる。実売買には進まず、前向き観察のみ続ける。"]
+    return ["読み方(事前に固定): 全通貨が達成 → 支持材料 / 一部のみ → 混在 / なし → ドル円のP2は偶然の可能性が高まる(実売買には進まない)。"]
+
+
+def run_london_multi(gmo_days: int, fxcm_years: int = 12, pair_names=None):
     started = time.monotonic()
-    notify(f"🌍 EUR/USD・GBP/USDでのロンドン・ブレイクアウト(P2・1分足)の検証を開始します(FXCM {fxcm_years}年ぶん+GMO直近{gmo_days}日)。約90分かかります(保存があれば短縮)。")
-    sections = ["🌍 他の通貨ペアでのロンドン・ブレイクアウト(P2・1分足。ドル円と同一ルール)",
-                "表記: 手数料込みの平均pips(勝率,t値,取引数)", "参考(ドル円・過去の検証): +2.2pips(勝率49%,t+2.6,n2500)"]
-    passed, notes_all = [], []
-    for pair in PAIRS:
+    pairs = _pairs_from_names(pair_names)
+    labels = "・".join(p.label for p in pairs)
+    notify(f"🌍 {labels}でのロンドン・ブレイクアウト(P2・1分足)の検証を開始します(FXCM {fxcm_years}年ぶん+GMO直近{gmo_days}日)。約{45 * len(pairs)}分かかります(保存があれば短縮)。")
+    sections = [f"🌍 他の通貨ペアでのロンドン・ブレイクアウト(P2・1分足。ドル円と同一ルール): {labels}",
+                "表記: 手数料込みの平均pips(勝率,t値,取引数)", "参考(ドル円・過去の検証): +2.2pips(勝率49%,t+2.6,n2500)"] + _reading_guide(pairs)
+    passed = []
+    for pair in pairs:
         fx, gmo, notes1, notes2, partial1, partial2 = collect_results(gmo_days, fxcm_years, pair)
         for note in notes1 + notes2:
             logger.info("[LONDON-MULTI] %s", note)
@@ -89,12 +106,16 @@ def run_london_multi(gmo_days: int, fxcm_years: int = 12):
         if partial1 or partial2:
             section += "\n  ※取得が途中で止まった期間があります: " + " / ".join(n for n in notes1 + notes2 if "途中で停止" in n)
         sections += ["", section]
-        notes_all += [n for n in notes1 + notes2 if "なし" in n and "ファイル" in n]
         if ok:
             passed.append(pair.label)
+    common = []
+    if any(p.label.endswith("/USD") for p in pairs):
+        common.append("ドル円とは米ドルの共通要因があり、完全に独立ではない。")
+    if any(p.label.endswith("/JPY") for p in pairs):
+        common.append("ドル円とは円の共通要因があり、独立した確認ではない。")
     sections += ["", "■5条件をすべて満たした通貨ペア: " + (", ".join(passed) if passed else "なし"),
-                 "※ルールは、ドル円と同一。結果を見てからの変更はしない。ドル円とは米ドルの共通要因があり、完全に独立ではない。",
-                 "※手数料(往復0.4pips)は、ドル円の前提の流用で、未確認の仮定。",
+                 "※ルールは、ドル円と同一。結果を見てからの変更はしない。" + "".join(common),
+                 "※手数料(往復0.4pips)は、ドル円の前提の流用で、未確認の仮定。円クロスは、呼値差がドル円より広い傾向がある(呼値差は、データの売値・買値に含まれる)。",
                  f"(所要{time.monotonic() - started:.0f}秒)"]
     report = "\n".join(sections)
     for line in report.splitlines():
@@ -111,13 +132,13 @@ def run_london_multi(gmo_days: int, fxcm_years: int = 12):
         time.sleep(1.0)
 
 
-def _safe_run(gmo_days: int, fxcm_years: int):
+def _safe_run(gmo_days: int, fxcm_years: int, pair_names=None):
     try:
-        run_london_multi(gmo_days, fxcm_years)
+        run_london_multi(gmo_days, fxcm_years, pair_names)
     except Exception as exc:
         logger.exception("[LONDON-MULTI] 検証に失敗しました")
         notify(f"他の通貨ペアのロンドン・ブレイクアウト検証に失敗しました: {_describe_error(exc)}", level="error")
 
 
-def run_london_multi_in_background(gmo_days: int, fxcm_years: int = 12):
-    threading.Thread(target=_safe_run, args=(gmo_days, fxcm_years), daemon=True, name="london-multi").start()
+def run_london_multi_in_background(gmo_days: int, fxcm_years: int = 12, pair_names=None):
+    threading.Thread(target=_safe_run, args=(gmo_days, fxcm_years, pair_names), daemon=True, name="london-multi").start()

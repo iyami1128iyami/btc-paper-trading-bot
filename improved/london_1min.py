@@ -70,6 +70,10 @@ class Pair:
 USDJPY = Pair()
 EURUSD = Pair("EUR/USD", "EUR_USD", "EURUSD", 0.0001)
 GBPUSD = Pair("GBP/USD", "GBP_USD", "GBPUSD", 0.0001)
+EURJPY = Pair("EUR/JPY", "EUR_JPY", "EURJPY", PIP)
+GBPJPY = Pair("GBP/JPY", "GBP_JPY", "GBPJPY", PIP)
+AUDJPY = Pair("AUD/JPY", "AUD_JPY", "AUDJPY", PIP)
+PAIRS_BY_KEY = {p.fxcm_symbol: p for p in (USDJPY, EURUSD, GBPUSD, EURJPY, GBPJPY, AUDJPY)}   # 環境変数 LONDON_MULTI_PAIRS で指定する名前
 
 
 # ---------------------------------------------------------------- 1日ぶんの取引(1分足)
