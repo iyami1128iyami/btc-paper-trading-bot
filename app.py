@@ -10,7 +10,7 @@ from flask import Flask, jsonify
 
 from config import (
     BACKTEST_COMPARE_DAYS, BREAKOUT_BACKTEST_DAYS, FETCH_INTERVAL_SEC, LONGSHORT_BACKTEST_DAYS, MOMENTUM_BACKTEST_YEARS,
-    LONDON_1MIN_DAYS, LONDON_1MIN_FXCM_YEARS, LONDON_DIAG_DAYS, LONDON_MULTI_DAYS, LONDON_BREAKOUT_DAYS, LONDON_OBSERVE, NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, NAKANE_OBSERVE, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
+    LONDON_1MIN_DAYS, LONDON_1MIN_FXCM_YEARS, LONDON_ANATOMY_DAYS, LONDON_DIAG_DAYS, LONDON_MULTI_DAYS, LONDON_BREAKOUT_DAYS, LONDON_OBSERVE, NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, NAKANE_OBSERVE, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
 )
 from improved.data_fetcher import fetch_klines
 from improved.strategy import generate_signal
@@ -138,6 +138,13 @@ if LONDON_MULTI_DAYS > 0:
 
     logger.info("[LONDON-MULTI] EUR/USD・GBP/USDのロンドン・ブレイクアウト検証を実行します(GMO直近%d日)", LONDON_MULTI_DAYS)
     run_london_multi_in_background(LONDON_MULTI_DAYS, LONDON_1MIN_FXCM_YEARS)
+
+if LONDON_ANATOMY_DAYS > 0:
+    # ロンドン・ブレイクアウトの負けトレードの解剖(通常は無効。観察のみ)。別スレッドで1回だけ実行する。
+    from improved.london_loss_anatomy import run_london_anatomy_in_background
+
+    logger.info("[LONDON-ANATOMY] ロンドン・ブレイクアウト負けトレードの解剖を実行します(GMO直近%d日)", LONDON_ANATOMY_DAYS)
+    run_london_anatomy_in_background(LONDON_ANATOMY_DAYS, LONDON_1MIN_FXCM_YEARS)
 
 if LONDON_OBSERVE == 1:
     # ロンドン・ブレイクアウトの前向き観察ボット(売買しない。毎営業日の終了後に、その日の1分足で仮想取引を計算する)。
