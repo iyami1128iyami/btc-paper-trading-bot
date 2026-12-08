@@ -223,6 +223,11 @@ if LONDON_DIAG_DAYS > 0 and (LONDON_1MIN_DAYS > 0 or LONDON_BREAKOUT_DAYS > 0):
 LONDON_MULTI_DAYS = _get_int("LONDON_MULTI_DAYS", "0")
 if not 0 <= LONDON_MULTI_DAYS <= 1100:
     raise RuntimeError(f"LONDON_MULTI_DAYS は0〜1100の整数にしてください(現在の値: {LONDON_MULTI_DAYS})")
+# LONDON_MULTI_PAIRS は、検証する通貨ペア(カンマ区切り。既定 EURUSD,GBPUSD)。使える名前: EURUSD, GBPUSD, EURJPY, GBPJPY, AUDJPY。
+_LONDON_MULTI_ALLOWED = ("EURUSD", "GBPUSD", "EURJPY", "GBPJPY", "AUDJPY")
+LONDON_MULTI_PAIRS = tuple(x.strip().upper() for x in os.getenv("LONDON_MULTI_PAIRS", "EURUSD,GBPUSD").split(",") if x.strip())
+if not LONDON_MULTI_PAIRS or any(x not in _LONDON_MULTI_ALLOWED for x in LONDON_MULTI_PAIRS):
+    raise RuntimeError(f"LONDON_MULTI_PAIRS は {', '.join(_LONDON_MULTI_ALLOWED)} をカンマ区切りで指定してください(現在の値: {LONDON_MULTI_PAIRS})")
 if LONDON_MULTI_DAYS > 0 and (LONDON_1MIN_DAYS > 0 or LONDON_BREAKOUT_DAYS > 0 or LONDON_DIAG_DAYS > 0):
     raise RuntimeError("LONDON_MULTI_DAYS は LONDON_1MIN_DAYS・LONDON_BREAKOUT_DAYS・LONDON_DIAG_DAYS と同時に有効にできません。どれか1つだけにしてください")
 
