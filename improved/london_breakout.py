@@ -168,8 +168,8 @@ def find_ohlc_columns(header: list[str]) -> dict:
     return {"dt": dt, "ohlc": [names[n] for n in need]}
 
 
-def parse_week_full(raw: bytes, fmt_hint: str | None = None):
-    """週ファイル(gzip)から、{UTCの日: {UTCの分: 8項目}}(UTC 0:00〜17:14、日本の営業日のみ)を返す。"""
+def parse_week_full(raw: bytes, fmt_hint: str | None = None, last_minute: int = LAST_MINUTE, business_only: bool = True):
+    """週ファイル(gzip)から、{UTCの日: {UTCの分: 8項目}}を返す。既定はUTC 0:00〜17:14・日本の営業日のみ(last_minute・business_onlyで広げられる)。"""
     text = gzip.decompress(raw).decode("utf-8", errors="replace")
     reader = csv.reader(io.StringIO(text))
     try:
@@ -190,7 +190,7 @@ def parse_week_full(raw: bytes, fmt_hint: str | None = None):
         except ValueError:
             continue
         minute = t.hour * 60 + t.minute
-        if minute > LAST_MINUTE or not is_business_day(t.date()):
+        if minute > last_minute or (business_only and not is_business_day(t.date())):
             continue
         try:
             vals = tuple(float(r[i]) for i in cols["ohlc"])

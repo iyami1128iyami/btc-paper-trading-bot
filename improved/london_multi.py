@@ -38,16 +38,13 @@ PAIRS: tuple[Pair, ...] = (EURUSD, GBPUSD)
 MIN_TRADES = 30
 
 
-def evaluate_pair(pair: Pair, fx: dict, gmo: dict) -> tuple[str, bool]:
-    t_fx, t_gmo = _trades(fx, "p2_1"), _trades(gmo, "p2_1")
+def evaluate_trades(t_fx: list[dict], t_gmo: list[dict], fx_label: str = "FXCM", gmo_label: str = "GMO") -> tuple[list[str], bool]:
+    """P2の取引リストを、事前に決めた5条件で評価する。戻り値: (行のリスト, 5条件をすべて満たしたか)。"""
     pooled = sorted(t_fx + t_gmo, key=lambda t: t["day"])
-    lines = [f"■{pair.label} P2(1分足) 営業日: FXCM {len(fx)}日・GMO {len(gmo)}日",
-             "  " + _line(f"{min(fx).year}-{max(fx).year}(FXCM)" if fx else "FXCM", t_fx),
-             "  " + _line(f"{min(gmo).year}-(GMO)" if gmo else "GMO", t_gmo),
-             "  " + _line("合算", pooled)]
+    lines = ["  " + _line(fx_label, t_fx), "  " + _line(gmo_label, t_gmo), "  " + _line("合算", pooled)]
     if len(pooled) < MIN_TRADES:
         lines.append("  取引が少なく判定できません")
-        return "\n".join(lines), False
+        return lines, False
     nets = [t["net"] for t in pooled]
     st = stats(nets)
     half = len(nets) // 2
@@ -70,9 +67,18 @@ def evaluate_pair(pair: Pair, fx: dict, gmo: dict) -> tuple[str, bool]:
     ]
     ng = [name for name, ok in checks if not ok]
     lines.append("  " + ("5項目すべて達成" if not ng else "未達: " + "、".join(ng)))
-    lines.append("  追試(ドル円の解剖で見た早期撤退3案を、そのまま当てる。基準との差。平均[95%信頼区間]):")
-    lines += scenario_lines(_p2_trades(fx, gmo), indent="    ")
-    return "\n".join(lines), not ng
+    return lines, not ng
+
+
+def evaluate_pair(pair: Pair, fx: dict, gmo: dict) -> tuple[str, bool]:
+    t_fx, t_gmo = _trades(fx, "p2_1"), _trades(gmo, "p2_1")
+    lines = [f"■{pair.label} P2(1分足) 営業日: FXCM {len(fx)}日・GMO {len(gmo)}日"]
+    body, ok = evaluate_trades(t_fx, t_gmo, f"{min(fx).year}-{max(fx).year}(FXCM)" if fx else "FXCM", f"{min(gmo).year}-(GMO)" if gmo else "GMO")
+    lines += body
+    if len(t_fx) + len(t_gmo) >= MIN_TRADES:
+        lines.append("  追試(ドル円の解剖で見た早期撤退3案を、そのまま当てる。基準との差。平均[95%信頼区間]):")
+        lines += scenario_lines(_p2_trades(fx, gmo), indent="    ")
+    return "\n".join(lines), ok
 
 
 def _pairs_from_names(names) -> tuple[Pair, ...]:
