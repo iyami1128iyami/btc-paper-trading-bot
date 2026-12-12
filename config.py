@@ -249,6 +249,14 @@ if not 0 <= LONDON_ALT_BOX_DAYS <= 1100:
 if LONDON_ALT_BOX_DAYS > 0 and (LONDON_1MIN_DAYS > 0 or LONDON_BREAKOUT_DAYS > 0 or LONDON_DIAG_DAYS > 0 or LONDON_MULTI_DAYS > 0 or LONDON_ANATOMY_DAYS > 0):
     raise RuntimeError("LONDON_ALT_BOX_DAYS は他の LONDON_*_DAYS と同時に有効にできません。どれか1つだけにしてください")
 
+# 1にすると、起動後、別ボックス時間帯(案A・案B)の損益を「価格の動き」と「コスト」に分ける診断を1回実行する(観察のみ)。0なら無効。
+# 保存(Redis)があれば数分、なければデータを取得し直す(約2時間。その間は他の LONDON_*_DAYS と同時に使わない)。
+LONDON_ALT_COST = _get_int("LONDON_ALT_COST", "0")
+if LONDON_ALT_COST not in (0, 1):
+    raise RuntimeError(f"LONDON_ALT_COST は0か1にしてください(現在の値: {LONDON_ALT_COST})")
+if LONDON_ALT_COST == 1 and (LONDON_1MIN_DAYS > 0 or LONDON_BREAKOUT_DAYS > 0 or LONDON_DIAG_DAYS > 0 or LONDON_MULTI_DAYS > 0 or LONDON_ANATOMY_DAYS > 0 or LONDON_ALT_BOX_DAYS > 0):
+    raise RuntimeError("LONDON_ALT_COST は他の LONDON_*_DAYS と同時に有効にできません。どれか1つだけにしてください")
+
 # 1にすると、ロンドン・ブレイクアウトの「前向き観察ボット」を常駐させる(売買はしない)。
 # 毎営業日の終了後(UTC 17:30)にその日の1分足を取得して仮想取引を計算し、週の最終営業日に週報をTelegramへ通知する。0なら無効。
 LONDON_OBSERVE = _get_int("LONDON_OBSERVE", "0")

@@ -10,7 +10,7 @@ from flask import Flask, jsonify
 
 from config import (
     BACKTEST_COMPARE_DAYS, BREAKOUT_BACKTEST_DAYS, FETCH_INTERVAL_SEC, LONGSHORT_BACKTEST_DAYS, MOMENTUM_BACKTEST_YEARS,
-    LONDON_1MIN_DAYS, LONDON_1MIN_FXCM_YEARS, LONDON_ALT_BOX_DAYS, LONDON_ANATOMY_DAYS, LONDON_DIAG_DAYS, LONDON_MULTI_DAYS, LONDON_MULTI_PAIRS, LONDON_BREAKOUT_DAYS, LONDON_OBSERVE, NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, NAKANE_OBSERVE, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
+    LONDON_1MIN_DAYS, LONDON_1MIN_FXCM_YEARS, LONDON_ALT_BOX_DAYS, LONDON_ALT_COST, LONDON_ANATOMY_DAYS, LONDON_DIAG_DAYS, LONDON_MULTI_DAYS, LONDON_MULTI_PAIRS, LONDON_BREAKOUT_DAYS, LONDON_OBSERVE, NAKANE_BACKTEST_DAYS, NAKANE_FXCM_YEARS, NAKANE_LONG_YEARS, NAKANE_OBSERVE, RUN_EXCHANGE_DIAG, SPREAD_PROBE_MINUTES, SYMBOL, TRADING_MODE,
 )
 from improved.data_fetcher import fetch_klines
 from improved.strategy import generate_signal
@@ -152,6 +152,13 @@ if LONDON_ALT_BOX_DAYS > 0:
 
     logger.info("[LONDON-ALT] 別ボックス時間帯の検証を実行します(GMO直近%d日)", LONDON_ALT_BOX_DAYS)
     run_london_alt_box_in_background(LONDON_ALT_BOX_DAYS, LONDON_1MIN_FXCM_YEARS)
+
+if LONDON_ALT_COST == 1:
+    # 別ボックス時間帯の損益の分解(価格の動きとコスト。通常は無効。観察のみ)。別スレッドで1回だけ実行する。
+    from improved.london_alt_cost import run_alt_cost_diag_in_background
+
+    logger.info("[LONDON-ALT-COST] 別ボックス時間帯の損益の分解を実行します")
+    run_alt_cost_diag_in_background(1100, LONDON_1MIN_FXCM_YEARS)
 
 if LONDON_OBSERVE == 1:
     # ロンドン・ブレイクアウトの前向き観察ボット(売買しない。毎営業日の終了後に、その日の1分足で仮想取引を計算する)。
